@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import types
@@ -37,6 +38,35 @@ from jra_site_updater import (
     render_scores,
 )
 from jra_oci_batch import all_race_results_confirmed, generation_inputs_newer_than
+
+
+class RaceTimeBlendTest(unittest.TestCase):
+    day = dt.date(2026, 12, 5)
+
+    def test_time_signal_uses_the_going_immediately_after_the_clock(self):
+        horse = InternalHorse(number="1", name="A", past_texts=[
+            "2026年11月1日 東京 特別 1着 10頭 1600芝1:35.0 稍重 3F 34.0",
+            "2026年10月1日 京都 条件 3着 12頭 ダート1400 1:22.0 重",
+            "2026年12月5日 東京 1着 10頭 1600芝1:31.0 良",
+        ])
+        pars = {("東京", "turf", 1600, "firm"): 100, ("京都", "dirt", 1400, "wet"): 90}
+        self.assertAlmostEqual(updater.time_signal(horse, "turf", 1800, self.day, pars), 0.05 * 1600 / 1800)
+        self.assertIsNone(updater.time_signal(horse, "turf", 2300, self.day, pars))
+
+    def test_blend_midrank_neutral_default_and_forbids_future_par_table(self):
+        race = PublicRace("東京", 1, "12:00", "3歳以上", "芝1600m", "")
+        horses = [InternalHorse(number=str(i), name=str(i), score=float(4-i)) for i in range(1, 4)]
+        horses[0].past_texts = ["2026年11月1日 東京 1着 10頭 1600芝 1:38.0 良"]
+        horses[1].past_texts = ["2026年11月1日 東京 2着 10頭 1600芝 1:32.0 良"]
+        pars = {("東京", "turf", 1600, "firm"): 100}
+        with patch.object(updater, "load_time_pars", return_value=(self.day, pars)):
+            self.assertFalse(updater.apply_time_blend(horses, race, self.day))
+        with patch.object(updater, "load_time_pars", return_value=(self.day - dt.timedelta(days=1), pars)):
+            self.assertTrue(updater.apply_time_blend(horses, race, self.day))
+        self.assertEqual([horse.score for horse in horses], [67.0, 66.5, 16.5])
+
+    def test_midrank_matches_the_backtest_for_ties(self):
+        self.assertEqual(updater.percentile_scores({"1": 1.0, "2": 5.0, "3": 5.0}), {"1": 0, "2": 75, "3": 75})
 
 
 class JraPredictionFreezeTests(unittest.TestCase):

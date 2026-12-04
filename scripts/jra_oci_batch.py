@@ -198,6 +198,9 @@ def generation_inputs_newer_than(repo_dir: Path, generated_file: Path) -> bool:
     if not generated_file.exists():
         return True
     generated_mtime = generated_file.stat().st_mtime
+    if any(path.is_file() and path.stat().st_mtime > generated_mtime
+           for path in (repo_dir / "var").glob("jra_time_pars_*.json")):
+        return True
     watched_roots = [
         repo_dir / "scripts",
         repo_dir / "data",

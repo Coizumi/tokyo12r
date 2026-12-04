@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import html
 import json
+import math
 import re
 import shutil
 import time
@@ -35,6 +36,21 @@ MUDDY_SIRE_MAX_BONUS = 1.8
 MUDDY_SIRE_DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "muddy_sire_bonus.json"
 LEFT_TURN_VENUES = frozenset({"東京", "中京", "新潟"})
 RIGHT_TURN_VENUES = frozenset({"札幌", "函館", "福島", "中山", "京都", "阪神", "小倉"})
+TIME_WEIGHT = 0.33
+TIME_BLEND_NOTE = "走破時計を加味した総合指数"
+MIN_TIME_PAR_RACES = 5
+TIME_PAR_DIR = Path(__file__).resolve().parent.parent / "var"
+TIME_GOING_GROUPS = {"良": "firm", "稍重": "firm", "重": "wet", "不良": "wet"}
+TIME_SURFACES = {"芝": "turf", "ダート": "dirt", "ダ": "dirt"}
+TIME_PAST_HEADER = re.compile(
+    r"^(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(?:\d+回\s*)?("
+    + "|".join(sorted(LEFT_TURN_VENUES | RIGHT_TURN_VENUES)) + r")(?:\s|$)"
+)
+TIME_PAST_CLOCK = re.compile(
+    r"(?<![\d,])(?:(\d[\d,]{2,4})\s*(?:m\s*)?(芝|ダート|ダ)(?!ダ)|"
+    r"(芝|ダート|ダ)\s*(\d[\d,]{2,4})\s*(?:m\s*)?)\s*"
+    r"(?:(\d+):)?([0-5]?\d\.\d)\s*(稍重|不良|良|重)(?=\s|$)"
+)
 TURN_DIRECTION_MIN_TARGET_STARTS = 2
 TURN_DIRECTION_MIN_OPPOSITE_STARTS = 1
 TURN_DIRECTION_MAX_BONUS = 2.5
@@ -1003,6 +1019,90 @@ def public_pick(mark: str, horse: InternalHorse, popularity_status: str, note: s
     )
 
 
+@lru_cache(maxsize=8)
+def load_time_pars(path: Path) -> tuple[dt.date | None, dict[tuple[str, str, int, str], float]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        through = dt.date.fromisoformat(data["last_race_date"])
+        pars = {}
+        for record in data["records"]:
+            seconds = float(record["par_seconds"])
+            distance = int(record["distance_m"])
+            if int(record["race_count"]) >= MIN_TIME_PAR_RACES and math.isfinite(seconds) and seconds > 0 and distance > 0:
+                pars[(record["venue"], record["surface"], distance, record["going_group"])] = seconds
+        return through, pars
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"Time par table unavailable: {path.name}: {exc}", flush=True)
+        return None, {}
+
+
+def time_signal(horse: InternalHorse, surface: str, distance: int, target_date: dt.date,
+                pars: dict[tuple[str, str, int, str], float]) -> float | None:
+    total = weight_total = 0.0
+    recent = []
+    for raw in horse.past_texts:
+        text = unicodedata.normalize("NFKC", raw).strip()
+        header = TIME_PAST_HEADER.match(text)
+        if not header or not parse_finish_place(text) or "障害" in text:
+            continue
+        try:
+            past_date = dt.date(*(int(header[i]) for i in (1, 2, 3)))
+        except ValueError:
+            continue
+        if not dt.date(target_date.year, 1, 1) <= past_date < target_date:
+            continue
+        recent.append((header[4], TIME_PAST_CLOCK.search(text)))
+    for weight, (venue, clock) in zip(RECENT_WEIGHTS, recent):
+        if not clock:
+            continue
+        past_distance = int((clock[1] or clock[4]).replace(",", ""))
+        gap = abs(past_distance - distance)
+        if TIME_SURFACES[clock[2] or clock[3]] != surface or gap > min(400, distance * 0.25):
+            continue
+        par = pars.get((venue, surface, past_distance, TIME_GOING_GROUPS[clock[7]]))
+        seconds = int(clock[5] or 0) * 60 + float(clock[6])
+        if par and past_distance / 26 <= seconds <= past_distance / 7:
+            total += weight * (1 - gap / distance) * (par - seconds) / par
+            weight_total += weight
+    return total / weight_total if weight_total else None
+
+
+def percentile_scores(values: dict[str, float]) -> dict[str, float]:
+    groups: dict[float, list[str]] = {}
+    for number, score in values.items():
+        groups.setdefault(score, []).append(number)
+    output = {}
+    offset = 0
+    for score, numbers in sorted(groups.items()):
+        percentile = 100 * (offset + (len(numbers) - 1) / 2) / (len(values) - 1) if len(values) > 1 else 50.0
+        output.update(dict.fromkeys(numbers, percentile))
+        offset += len(numbers)
+    return output
+
+
+def apply_time_blend(horses: list[InternalHorse], race: PublicRace, target_date: dt.date) -> bool:
+    surface, distance = parse_course_condition(race.course)
+    if surface not in TIME_SURFACES or not distance or "障害" in race.title:
+        return False
+    through, pars = load_time_pars(TIME_PAR_DIR / f"jra_time_pars_{target_date.year}.json")
+    if not through or through >= target_date or not pars:
+        return False
+    values = {}
+    for horse in horses:
+        value = time_signal(horse, TIME_SURFACES[surface], distance, target_date, pars)
+        if value is not None:
+            values[horse.number] = value
+    if len(values) < 2:
+        return False
+    base = percentile_scores({horse.number: horse.score for horse in horses})
+    times = percentile_scores(values)
+    for horse in horses:
+        horse.score = round((1 - TIME_WEIGHT) * base[horse.number] + TIME_WEIGHT * times.get(horse.number, 50.0), 9)
+    return True
+
+
 def make_picks(
     horses: list[InternalHorse],
     popularity_status: str = "中間",
@@ -1029,10 +1129,15 @@ def make_picks(
                 + horse.muddy_sire_bonus,
                 3,
             )
-    ranked = sorted(horses, key=lambda item: (-item.score, horse_number(item), item.name))[:5]
+    base_scores = {horse.number: horse.score for horse in horses}
+    time_blended = race is not None and target_date is not None and apply_time_blend(horses, race, target_date)
+    # Stable sorting also leaves the full runner list in the same order as the marks on ties.
+    if time_blended:
+        horses.sort(key=lambda item: (-item.score, -base_scores[item.number], horse_number(item), item.name))
+    ranked = horses[:5] if time_blended else sorted(horses, key=lambda item: (-item.score, horse_number(item), item.name))[:5]
     picks: list[PublicPick] = []
     for mark, horse in zip(MARKS, ranked):
-        note = "近走・実績+血統適性指数" if race is not None else "近走・実績指数"
+        note = TIME_BLEND_NOTE if time_blended else ("近走・実績+血統適性指数" if race is not None else "近走・実績指数")
         picks.append(public_pick(mark, horse, popularity_status, note))
     return picks
 
@@ -1088,6 +1193,10 @@ def freeze_started_predictions(
         previous = previous_by_key.get((race.venue, race.race_no))
         if start_at is not None and current >= start_at and previous is not None and previous.picks:
             race.picks = previous.picks
+            previous_scores = {runner.number: runner.score for runner in previous.runners}
+            for runner in race.runners:
+                if runner.number in previous_scores:
+                    runner.score = previous_scores[runner.number]
 
 
 def pick_lookup(picks: list[PublicPick]) -> dict[str, PublicPick]:
@@ -1771,7 +1880,7 @@ def render_score_rows(race: PublicRace) -> str:
     if not race.runners:
         return '<div class="score-empty">全頭指数は準備中です。</div>'
     rows = []
-    ranked = sorted(race.runners, key=lambda item: (-item.score, horse_number(item), item.name))
+    ranked = sorted(race.runners, key=lambda item: -item.score)
     for rank, runner in enumerate(ranked, 1):
         popularity = f"{runner.popularity_rank} 人気" if runner.popularity_rank else "-"
         rows.append(
@@ -2072,6 +2181,8 @@ def main() -> int:
         previous_path = output / f"public-data{target_date.strftime('%Y%m%d')}.json"
         previous_races, _ = load_public_payload(previous_path if previous_path.exists() else None, target_date)
         freeze_started_predictions(races, previous_races, target_date)
+        blended_races = sum(bool(race.picks and race.picks[0].note == TIME_BLEND_NOTE) for race in races)
+        print(f"Time blend applied to {blended_races}/{len(races)} races for {target_date}", flush=True)
     else:
         races, loaded_generated_at = load_public_payload(args.input, target_date)
         generated_at = loaded_generated_at or generated_at

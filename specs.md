@@ -407,6 +407,8 @@ yearly  = YYYY
 
 ## jra-vmバッチ処理
 
+走破時計の基準表は `jra-vm` の `/opt/tokyo12r/var/jra_time_pars_YYYY.json` に手動配置する。既存集計の出典は [JRA年度別成績表（2026年）](https://www.jra.go.jp/datafile/seiseki/report/2026.html)（2026-12-05確認）。基準表や元PDFはGit、公開ディレクトリ、R2へ配置せず、公開用JSONの項目も増やさない。バッチによる新規収集・基準表の自動更新は行わない。予想ロジックは `forcast_for_jra.md` を参照する。
+
 1回の起動で以下を行う。
 
 1. 実行日または次開催日のJRA開催有無を確認
