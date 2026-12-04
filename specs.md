@@ -454,6 +454,7 @@ GitHub Actionsは過去データDBを持たない。jra-vmが生成した公開�
 バックアップ案:
 
 - GitHub Actionsの `workflow_dispatch` を手動または必要時に呼ぶ
+- コードのpushでは公開しない。ActionsにはVM内の走破時計基準表がないため、手動再生成時は時計補正なしとなる。
 - Actions側で公開HTMLを再生成する
 - Cloudflare Pagesへデプロイする
 

@@ -7,13 +7,6 @@ on:
         description: "Target date in JST (YYYY-MM-DD). Defaults to today."
         required: false
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - "assets/**"
-      - "scripts/jra_site_updater.py"
-      - ".github/workflows/deploy-tokyo12r.yml"
 
 concurrency:
   group: tokyo12r-pages
