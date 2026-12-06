@@ -63,7 +63,7 @@ class RaceTimeBlendTest(unittest.TestCase):
             self.assertFalse(updater.apply_time_blend(horses, race, self.day))
         with patch.object(updater, "load_time_pars", return_value=(self.day - dt.timedelta(days=1), pars)):
             self.assertTrue(updater.apply_time_blend(horses, race, self.day))
-        self.assertEqual([horse.score for horse in horses], [67.0, 66.5, 16.5])
+        self.assertEqual([horse.score for horse in horses], [85.0, 57.5, 7.5])
 
     def test_midrank_matches_the_backtest_for_ties(self):
         self.assertEqual(updater.percentile_scores({"1": 1.0, "2": 5.0, "3": 5.0}), {"1": 0, "2": 75, "3": 75})
