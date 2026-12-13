@@ -58,6 +58,7 @@ TURN_DIRECTION_MAX_PENALTY = 3.5
 STANDARD_MARK_RULES_V2_START = dt.date(2026, 8, 2)
 BET_RULES_V3_START = dt.date(2026, 8, 8)
 BET_RULES_V4_START = dt.date(2026, 8, 15)
+EXACTA_START = dt.date(2026, 12, 13)
 CLASS_WEIGHT_BONUS_RULES = [
     ("GI", r"\bG(?:I|1)\b", 0.60),
     ("GII", r"\bG(?:II|2)\b", 0.50),
@@ -1209,7 +1210,12 @@ def format_formula(marks: list[str], lookup: dict[str, PublicPick]) -> str:
 
 def bet_definitions(target_date: dt.date | None = None) -> list[dict[str, object]]:
     if target_date is None or target_date >= BET_RULES_V4_START:
-        wide = list(combinations(("○", "▲", "△"), 2))
+        if target_date is None or target_date >= EXACTA_START:
+            tickets = [("◎", mark) for mark in MARKS[1:]]
+            first_bet = {"label": "馬単", "formula": "◎ → ○▲△☆", "count": len(tickets), "tickets": tickets}
+        else:
+            tickets = list(combinations(("○", "▲", "△"), 2))
+            first_bet = {"label": "ワイドBOX", "formula": "○▲△ BOX", "count": len(tickets), "tickets": tickets}
         trio = list(combinations(MARKS, 3))
         trifecta = [
             combo
@@ -1217,7 +1223,7 @@ def bet_definitions(target_date: dt.date | None = None) -> list[dict[str, object
             if len(set(combo)) == 3
         ]
         return [
-            {"label": "ワイドBOX", "formula": "○▲△ BOX", "count": len(wide), "tickets": wide},
+            first_bet,
             {"label": "3連複BOX", "formula": "◎○▲△☆ BOX", "count": len(trio), "tickets": trio},
             {"label": "3連単フォーメーション", "formula": "◎○ - ◎○▲ - ◎○▲△☆", "count": len(trifecta), "tickets": trifecta},
         ]
@@ -1300,7 +1306,9 @@ def payouts_for_ticket(payouts: list[PublicPayout], bet_type: str, numbers: tupl
     return [
         payout
         for payout in payouts
-        if normalize_bet_type(payout.bet_type) == normalized and set(normalize_numbers(payout.combination)) == expected
+        if normalize_bet_type(payout.bet_type) == normalized
+        and (normalize_numbers(payout.combination) == numbers if normalized == "馬単"
+             else set(normalize_numbers(payout.combination)) == expected)
     ]
 
 
@@ -1372,7 +1380,24 @@ def bet_outcomes(race: PublicRace, target_date: dt.date | None = None) -> list[d
         payout_type = section_payout_type(label)
         payout = payout_for_type(race.payouts, payout_type)
         payout_details: list[dict[str, str]] = []
-        if "ワイド" in label:
+        if payout_type == "馬単":
+            lookup = pick_lookup(race.picks)
+            first = {row.horse_number for row in race.result_rows if row.rank == "1"}
+            second = first if len(first) > 1 else {row.horse_number for row in race.result_rows if row.rank == "2"}
+            winning_pairs = {(a, b) for a in first for b in second if a != b}
+            matched = []
+            payout = None
+            for ticket in section["tickets"]:
+                numbers = tuple(lookup[mark].horse_number for mark in ticket)
+                if numbers not in winning_pairs:
+                    continue
+                matches = payouts_for_ticket(race.payouts, payout_type, numbers)
+                payout = matches[0] if matches else None
+                matched.append({"ticket": "→".join(ticket), "amount": payout.amount if payout else ""})
+            hit = bool(matched)
+            if len(matched) > 1:
+                payout_details = matched
+        elif "ワイド" in label:
             lookup = pick_lookup(race.picks)
             for ticket in hit_tickets:
                 numbers = tuple(lookup[mark].horse_number for mark in ticket if mark in lookup)

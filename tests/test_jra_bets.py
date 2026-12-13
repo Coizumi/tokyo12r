@@ -282,7 +282,7 @@ class JraBatchSkipTests(unittest.TestCase):
 
 class JraBetDefinitionTests(unittest.TestCase):
     def test_wide_and_trio_box_definitions(self):
-        wide = next(section for section in bet_definitions() if section["label"] == "ワイドBOX")
+        wide = next(section for section in bet_definitions(dt.date(2026, 12, 12)) if section["label"] == "ワイドBOX")
         trio = next(section for section in bet_definitions() if section["label"] == "3連複BOX")
 
         self.assertEqual(wide["formula"], "○▲△ BOX")
@@ -326,7 +326,7 @@ class JraBetDefinitionTests(unittest.TestCase):
         self.assertEqual(sections[0]["count"], 4)
 
     def test_wide_and_trio_result_check_use_the_new_ticket_sets(self):
-        wide = next(section for section in bet_definitions() if section["label"] == "ワイドBOX")
+        wide = next(section for section in bet_definitions(dt.date(2026, 12, 12)) if section["label"] == "ワイドBOX")
         trio = next(section for section in bet_definitions() if section["label"] == "3連複BOX")
         tickets = {tuple(ticket) for ticket in trio["tickets"]}
 
@@ -337,6 +337,34 @@ class JraBetDefinitionTests(unittest.TestCase):
         self.assertEqual(updater.section_payout_type(str(wide["label"])), "ワイド")
         self.assertTrue(any(is_winning_ticket(str(trio["label"]), ticket, ("○", "☆", "▲")) for ticket in tickets))
         self.assertTrue(any(is_winning_ticket(str(trio["label"]), ticket, ("▲", "△", "☆")) for ticket in tickets))
+
+    def test_exacta_replaces_wide_starting_december_thirteenth(self):
+        old = bet_definitions(dt.date(2026, 12, 12))
+        new = bet_definitions(dt.date(2026, 12, 13))
+        self.assertEqual(old[0]["label"], "ワイドBOX")
+        self.assertEqual(new[0], {"label": "馬単", "formula": "◎ → ○▲△☆", "count": 4,
+                                  "tickets": [("◎", mark) for mark in "○▲△☆"]})
+        self.assertEqual(new[1:], old[1:])
+
+    def test_exacta_requires_order_and_uses_the_matching_payout(self):
+        race = PublicRace("東京", 1, "12:00", "Test", "芝1600m", "")
+        race.picks = [PublicPick(mark, str(i), None, "", 80, "", str(i))
+                      for i, mark in enumerate("◎○▲△☆", 1)]
+        day = dt.date(2026, 12, 13)
+        self.assertEqual(updater.bet_outcomes(race, day)[0]["status"], "pending")
+        race.result_rows = [PublicResultRow("1", "1", "1"), PublicResultRow("2", "3", "3")]
+        race.payouts = [updater.PublicPayout("馬単", "3-1", "900円"), updater.PublicPayout("馬単", "1-3", "600円")]
+        outcome = updater.bet_outcomes(race, day)[0]
+        self.assertEqual((outcome["status"], outcome["amount"]), ("hit", "600円"))
+        race.result_rows[1] = PublicResultRow("2", "4", "4")
+        self.assertEqual(updater.bet_outcomes(race, day)[0]["amount"], "")
+        race.result_rows = [PublicResultRow("1", "3", "3"), PublicResultRow("2", "1", "1")]
+        self.assertEqual(updater.bet_outcomes(race, day)[0]["status"], "miss")
+        race.result_rows = [PublicResultRow("1", "1", "1"), PublicResultRow("2", "3", "3"),
+                            PublicResultRow("2", "4", "4")]
+        race.payouts.append(updater.PublicPayout("馬単", "1-4", "1,000円"))
+        self.assertEqual(updater.bet_outcomes(race, day)[0]["payout_details"],
+                         [{"ticket": "◎→▲", "amount": "600円"}, {"ticket": "◎→△", "amount": "1,000円"}])
 
     def test_wide_outcome_lists_each_winning_combination_and_payout(self):
         race = PublicRace(
