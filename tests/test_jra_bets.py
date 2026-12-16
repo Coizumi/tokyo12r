@@ -686,5 +686,50 @@ class TurnDirectionBiasTests(unittest.TestCase):
         self.assertIsNone(updater.parse_past_turn_direction_result("2026年9月1日 東京 1着"))
 
 
+class RacePlanTests(unittest.TestCase):
+    def race(self, rank, gap, second_gap=4):
+        scores = [90, 90-gap, 90-gap-second_gap, 65, 60]
+        return PublicRace("東京", 1, "10時00分", "", "", "", picks=[
+            PublicPick(m, str(i), rank if i == 1 else i, "", scores[i-1], "", str(i))
+            for i, m in enumerate(updater.MARKS, 1)])
+
+    def test_selection(self):
+        for rank, gap, diff, expected in [(1,9,4,0),(2,1,0,0),(3,8,3,500),
+                                          (4,6,2,400),(6,5,3,400),(3,1,4,200),(2,3,3,1000)]:
+            race = self.race(rank,gap,diff)
+            self.assertEqual(updater.plan_cost(updater.bet_sections(race.picks, dt.date(2026,12,18))),2600)
+            self.assertEqual(updater.plan_cost(updater.bet_sections(race.picks, dt.date(2026,12,19))),expected)
+        with self.assertRaises(ValueError):
+            updater.plan_cost([{"tickets": [()] * 31}])
+
+    def test_rev2_pair(self):
+        picks = self.race(3,1,4).picks
+        sections = updater.choose_plan(picks)[1]
+        self.assertEqual([s["label"] for s in sections], ["ワイド", "馬連"])
+        self.assertEqual([s["tickets"] for s in sections], [[("◎", "○")]] * 2)
+        self.assertEqual(updater.plan_cost(updater.choose_plan(picks, revision=1)[1]), 1000)
+
+    def test_frozen_skip(self):
+        day = updater.PLAN_START
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "previous.json"
+            path.write_text(json.dumps(public_payload(day, "", [self.race(1,9)])), encoding="utf-8")
+            previous, _ = load_public_payload(path, day)
+        current = self.race(4,6)
+        freeze_started_predictions([current], previous, day, dt.datetime(2026,12,19,11,tzinfo=JST))
+        with patch.object(updater, "choose_plan", side_effect=AssertionError):
+            self.assertIn("見", updater.render_plan(current, day))
+            self.assertEqual(updater.bet_outcomes(current, day), [])
+
+    def test_order_and_multiple_wide(self):
+        race = self.race(7,4)
+        race.result_rows = [PublicResultRow(str(i),str(i),"") for i in range(1,4)]
+        race.payouts = [updater.PublicPayout("ワイド", pair, "330円") for pair in ("1-2","3-1","2-3")]
+        result = updater.bet_outcomes(race, updater.PLAN_START)
+        self.assertEqual(len(result[0]["payout_details"]),2)
+        payout = updater.PublicPayout("3連単","3-2-1","100円")
+        self.assertFalse(updater.payouts_for_ticket([payout],"3連単",("1","2","3")))
+
+
 if __name__ == "__main__":
     unittest.main()

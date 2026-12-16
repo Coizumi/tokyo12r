@@ -59,6 +59,7 @@ STANDARD_MARK_RULES_V2_START = dt.date(2026, 8, 2)
 BET_RULES_V3_START = dt.date(2026, 8, 8)
 BET_RULES_V4_START = dt.date(2026, 8, 15)
 EXACTA_START = dt.date(2026, 12, 13)
+PLAN_START = dt.date(2026, 12, 19)
 CLASS_WEIGHT_BONUS_RULES = [
     ("GI", r"\bG(?:I|1)\b", 0.60),
     ("GII", r"\bG(?:II|2)\b", 0.50),
@@ -81,7 +82,7 @@ GOOGLE_ANALYTICS_SCRIPT = """  <script async src="https://www.googletagmanager.c
   </script>"""
 ADSENSE_SCRIPT = """  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-6637962622384846"
      crossorigin="anonymous"></script>"""
-SITE_CSS_VERSION = "20260905-race-badge-padding"
+SITE_CSS_VERSION = "20261219-plan-r2"
 
 
 @dataclass
@@ -158,6 +159,7 @@ class PublicRace:
     result_status: str = "未確定"
     result_rows: list[PublicResultRow] = field(default_factory=list)
     payouts: list[PublicPayout] = field(default_factory=list)
+    saved_plan: tuple[str, list[dict]] | None = None
 
 
 def normalize_text(value: str) -> str:
@@ -1194,6 +1196,7 @@ def freeze_started_predictions(
         previous = previous_by_key.get((race.venue, race.race_no))
         if start_at is not None and current >= start_at and previous is not None and previous.picks:
             race.picks = previous.picks
+            race.saved_plan = previous.saved_plan
             previous_scores = {runner.number: runner.score for runner in previous.runners}
             for runner in race.runners:
                 if runner.number in previous_scores:
@@ -1281,7 +1284,60 @@ def bet_definitions(target_date: dt.date | None = None) -> list[dict[str, object
     ]
 
 
+def choose_plan(picks: list[PublicPick], *, revision: int = 2) -> tuple[str, list[dict]]:
+    lookup = pick_lookup(picks)
+    if not all(mark in lookup for mark in MARKS):
+        return "印が未確定", []
+    selected = [lookup[m] for m in MARKS]
+    if len({p.horse_number for p in selected if p.horse_number}) != 5:
+        return "馬番が未確定", []
+    top, second, third = selected[:3]
+    rank = top.popularity_rank
+    gap = top.score - second.score
+    if not rank or not second.popularity_rank:
+        return "人気未取得", []
+    if rank == 1 and (gap >= 8 or second.popularity_rank == 2):
+        return "上位人気に集中・低配当警戒", []
+    if top.score - third.score < 2:
+        return "上位3頭が拮抗", []
+
+    def section(label, formula, tickets):
+        rows = list(tickets)
+        return dict(label=label, formula=formula, tickets=rows, count=len(rows))
+
+    pairs = [("◎", mark) for mark in MARKS[1:]]
+    quinella = section("馬連", "◎ − ○▲△☆", pairs)
+    wide = section("ワイド", "◎ − ○▲△☆", pairs)
+    pair = section("馬連", "◎ − ○", pairs[:1])
+    if revision == 1:
+        exacta, trio, trifecta = bet_definitions(EXACTA_START)
+    if gap >= 8 and 3 <= rank <= 5 and second.score - third.score >= 3:
+        if revision == 1:
+            return "上位2頭優勢・◎は3〜5番人気", [exacta, trifecta]
+        return "上位2頭優勢・◎の複勝圏を重視", [wide, pair]
+    if gap >= 5 and rank <= 5:
+        if revision == 1:
+            return "◎優勢・相手を広く", [exacta, quinella]
+        return "◎優勢・着順を問わず流す", [quinella]
+    if rank >= 6:
+        return "人気薄の◎・複勝圏狙い", [wide]
+    if gap < 2:
+        if revision == 1:
+            return "二強・着順不問", [trio]
+        return "二強・◎○に絞る", [section("ワイド", "◎ − ○", pairs[:1]), pair]
+    axis = section("3連複", "◎軸 − ○▲△☆", (("◎", a, b) for a, b in combinations(MARKS[1:], 2)))
+    return "◎を軸に相手分散", [quinella, axis]
+
+
+def race_plan(race: PublicRace, day: dt.date | None) -> tuple[str, list[dict]]:
+    if day and day >= PLAN_START:
+        return race.saved_plan or choose_plan(race.picks)
+    return "", bet_sections(race.picks, day)
+
+
 def bet_sections(picks: list[PublicPick], target_date: dt.date | None = None) -> list[dict[str, object]]:
+    if target_date and target_date >= PLAN_START:
+        return choose_plan(picks)[1]
     lookup = pick_lookup(picks)
     if len(lookup) < 5:
         return []
@@ -1307,7 +1363,7 @@ def payouts_for_ticket(payouts: list[PublicPayout], bet_type: str, numbers: tupl
         payout
         for payout in payouts
         if normalize_bet_type(payout.bet_type) == normalized
-        and (normalize_numbers(payout.combination) == numbers if normalized == "馬単"
+        and (normalize_numbers(payout.combination) == numbers if normalized in {"馬単", "3連単"}
              else set(normalize_numbers(payout.combination)) == expected)
     ]
 
@@ -1353,7 +1409,7 @@ def is_winning_ticket(label: str, ticket: tuple[str, ...], marks: tuple[str | No
 
 
 def bet_outcomes(race: PublicRace, target_date: dt.date | None = None) -> list[dict[str, object]]:
-    sections = bet_sections(race.picks, target_date)
+    sections = race_plan(race, target_date)[1]
     if not sections:
         return []
     if not race.result_rows:
@@ -1380,7 +1436,20 @@ def bet_outcomes(race: PublicRace, target_date: dt.date | None = None) -> list[d
         payout_type = section_payout_type(label)
         payout = payout_for_type(race.payouts, payout_type)
         payout_details: list[dict[str, str]] = []
-        if payout_type == "馬単":
+        if target_date and target_date >= PLAN_START:
+            lookup = pick_lookup(race.picks)
+            for ticket in section["tickets"]:
+                numbers = tuple(lookup[m].horse_number for m in ticket)
+                matches = payouts_for_ticket(race.payouts, payout_type, numbers)
+                if matches:
+                    sep = "→" if payout_type in {"馬単", "3連単"} else "-"
+                    payout_details.append({"ticket": sep.join(ticket), "amount": matches[0].amount})
+            hit = bool(payout_details)
+            if not hit and (not payout or hit_tickets):
+                outcomes.append(dict(label=label, formula=section["formula"], count=section["count"],
+                                     status="pending", amount=""))
+                continue
+        elif payout_type == "馬単":
             lookup = pick_lookup(race.picks)
             first = {row.horse_number for row in race.result_rows if row.rank == "1"}
             second = first if len(first) > 1 else {row.horse_number for row in race.result_rows if row.rank == "2"}
@@ -1474,7 +1543,8 @@ def public_payload(date: dt.date, generated_at: str, races: list[PublicRace]) ->
                     }
                     for pick in race.picks
                 ],
-                "bets": bet_sections(race.picks, date),
+                "bets": race_plan(race, date)[1],
+                **({"plan_reason": race_plan(race, date)[0]} if date >= PLAN_START else {}),
                 "bet_outcomes": bet_outcomes(race, date),
             }
             for race in races
@@ -1537,7 +1607,8 @@ def oci_payload(date: dt.date, generated_at: str, races: list[PublicRace]) -> di
                     }
                     for pick in race.picks
                 ],
-                "bets": bet_sections(race.picks, date),
+                "bets": race_plan(race, date)[1],
+                **({"plan_reason": race_plan(race, date)[0]} if date >= PLAN_START else {}),
                 "bet_outcomes": bet_outcomes(race, date),
             }
         )
@@ -1608,6 +1679,7 @@ def load_public_payload(input_path: Path | None, target_date: dt.date) -> tuple[
                 result_status=str(item.get("result_status", "未確定")),
                 result_rows=result_rows,
                 payouts=payouts,
+                saved_plan=(item["plan_reason"], item["bets"]) if "plan_reason" in item else None,
             )
         )
     return races, str(payload.get("generated_at", ""))
@@ -1664,6 +1736,8 @@ def render_result_button(date_key: str, race: PublicRace) -> str:
 
 
 def render_common_bets(target_date: dt.date) -> str:
+    if target_date >= PLAN_START:
+        return '<div class="common-bets">各点100円　基本1,200円以内 ／ 上限3,000円　見＝購入なし　指数・人気による試算（オッズ未反映）</div>'
     rows = [
         (str(section["label"]), str(section["formula"]), f'{int(section["count"])}点')
         for section in bet_definitions(target_date)
@@ -1703,7 +1777,32 @@ def render_result_rows(race: PublicRace) -> str:
     return f'<ol class="result-list">{"".join(items)}</ol>'
 
 
+def plan_cost(sections: list[dict]) -> int:
+    cost = sum(len(s["tickets"]) for s in sections) * 100
+    if cost > 3000:
+        raise ValueError("買い目が1レースの上限を超えています")
+    return cost
+
+
+def render_plan(race: PublicRace, day: dt.date) -> str:
+    if day < PLAN_START:
+        return ""
+    reason, sections = race_plan(race, day)
+    rows = "".join(
+        f'<div><b>{html.escape(s["label"].replace("フォーメーション", ""))}</b>'
+        f'<span>{html.escape(s["formula"])}</span><strong>{s["count"]}点</strong></div>'
+        for s in sections
+    )
+    return (
+        f'<section class="plan{"" if sections else " skip"}">'
+        f'<header><b>{"買い目" if sections else "見"}</b><span>{html.escape(reason)}</span>'
+        f'<strong>{plan_cost(sections):,}円</strong></header>{rows}</section>'
+    )
+
+
 def render_bet_outcomes(race: PublicRace, target_date: dt.date) -> str:
+    if target_date >= PLAN_START and not race_plan(race, target_date)[1]:
+        return ""
     outcomes = bet_outcomes(race, target_date)
     if not outcomes:
         return '<div class="bet-outcomes pending">買い目結果 未確定</div>'
@@ -1769,6 +1868,7 @@ def render_index(date_label: str, date_key: str, races: list[PublicRace], genera
                         <time>{html.escape(race.start_time)}</time>
                       </div>
                       {render_picks(race)}
+                      {render_plan(race, target_date)}
                       {render_result_button(date_key, race)}
                     </article>
                     """
@@ -1851,6 +1951,7 @@ def render_results(date_label: str, date_key: str, races: list[PublicRace], gene
                       <div class="race-status">結果 {html.escape(race.result_status)}</div>
                       {render_result_rows(race)}
                       {render_picks(race)}
+                      {render_plan(race, target_date)}
                       {render_bet_outcomes(race, target_date)}
                     </article>
                     """
@@ -2059,6 +2160,18 @@ main { width:min(1180px, calc(100vw - 24px)); margin:16px auto 40px; }
 .popularity { flex:0 0 auto; border:1px solid #cce8d5; border-radius:999px; padding:3px 6px; background:white; color:var(--deep); font-size:11px; font-weight:800; white-space:nowrap; }
 .mark { display:grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--green); color:white; font-weight:900; }
 .race-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
+.race-list .race-card { display:flex; flex-direction:column; min-width:0; }
+.race-list .picks { margin-bottom:auto; }
+.plan { margin-top:12px; font-size:13px; border-top:2px solid var(--green); font-variant-numeric:tabular-nums; }
+.plan header,.plan div { display:grid; grid-template-columns:auto 1fr auto; gap:8px; align-items:center; padding:7px 8px; }
+.plan header { color:var(--deep); background:#e9f5eb; }
+.plan header span { font-size:12px; }
+.plan header strong { font-size:15px; }
+.plan div { border-bottom:1px solid var(--line); }
+.plan div span { overflow-wrap:anywhere; }
+.plan.skip { border-color:#7695aa; }
+.plan.skip header { background:#e8eff4; color:#354f63; }
+.plan.skip b { background:#506f87; color:white; padding:2px 7px; border-radius:4px; }
 .source-link { display:inline-block; text-decoration:none; border:1px solid #d8a325; border-radius:6px; padding:7px 10px; background:#fff1bd; color:#7a5600; font-size:13px; font-weight:800; }
 .result-link.disabled { border-color:#d6dbe1; background:#eef1f4; color:#8d96a1; cursor:not-allowed; pointer-events:none; }
 .score-link { border-color:#bfd8ed; background:#eef7ff; color:#0b527c; }
